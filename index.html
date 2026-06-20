@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>BLE Printer Direct Control</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/encoding-japanese/2.0.0/encoding.min.js"></script>
+    <style>
+        body { font-family: sans-serif; padding: 20px; max-width: 450px; margin: 0 auto; background: #f4f6f9; }
+        .card { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.05); }
+        h2 { text-align: center; color: #333; margin-top: 0; }
+        textarea { width: 100%; box-sizing: border-box; padding: 12px; font-size: 16px; border: 2px solid #ddd; border-radius: 6px; }
+        button { width: 100%; padding: 15px; font-size: 16px; font-weight: bold; background-color: #00cc77; color: white; border: none; border-radius: 6px; cursor: pointer; margin-top: 15px; }
+        button:hover { background-color: #00b366; }
+        #status { margin-top: 15px; font-size: 13px; color: #555; background: #e9ecef; padding: 10px; border-radius: 4px; white-space: pre-wrap; text-align: left; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h2>🖨️ BLE プリンターダイレクト印刷</h2>
+    <p style="font-size:12px; color:#666; text-align:center;">「Bluetoothprinter」という名前のBLE機器に直接データを送信します。</p>
+    
+    <textarea id="inputText" rows="8">【BLEダイレクト印刷成功！】
+ジージャン ZJ-5805DD
+
+BLE (Bluetooth Low Energy) の
+電波を使って、ブラウザから直接
+コマンドを送り込んでいます。
+
+漢字も、ひらがなも、長文も、
+これで普通に全部印刷できます！
+
+--------------------------
+2026/06/20 テスト完了
+--------------------------
+</textarea>
+
+    <button onclick="printBLE()">Bluetoothで直接印刷</button>
+    <div id="status">ステータ= 待機中</div>
+</div>
+
+<script>
+async function printBLE() {
+    const statusDiv = document.getElementById('status');
+    const text = document.getElementById('inputText').value;
+    
+    statusDiv.innerText = "「Bluetoothprinter」を探しています...\n(ポップアップが出たら選択してください)";
+
+    try {
+        // 1. BLEデバイスの検索
+        // デバイス名「Bluetoothprinter」を狙い撃ちし、一般的なBLEプリンタのサービスをすべて許可します
+        const device = await navigator.bluetooth.requestDevice({
+            filters: [{ name: 'Bluetoothprinter' }],
+            optionalServices: [
+                '0000fee7-0000-1000-8000-00805f9b34fb', // ZJiang用
+                '000018f0-0000-1000-8000-00805f9b34fb', // 汎用プリンタ用
+                '49535343-fe7d-4158-9375-ca2de46ec14d'  // 中華BLE汎用
+            ]
+        });
+
+        statusDiv.innerText = "プリンターにBLE接続中...";
+        const server = await device.gatt.connect();
+        
+        statusDiv.innerText = "利用可能な制御サービスを探索中...";
+        let writeCharacteristic = null;
+
+        // デバイスが持っている全サービスをチェックして、書き込み可能な通り道を探す
+        const services = await server.getPrimaryServices();
+        for (const service of services) {
+            const characteristics = await service.getCharacteristics();
+            for (const char of characteristics) {
+                // 「書き込み(write)」または「応答なし書き込み(writeWithoutResponse)」ができるキャラクタリスティックを確保
+                if (char.properties.write || char.properties.writeWithoutResponse) {
+                    writeCharacteristic = char;
+                    break;
+                }
+            }
+            if (writeCharacteristic) break;
+        }
+
+        if (!writeCharacteristic) {
+            throw new Error("データを書き込めるBLEサービスが見つかりませんでした。");
+        }
+
+        statusDiv.innerText = "印刷データをESC/POS形式に変換中...";
+
+        // 2. ESC/POS コマンドの組み立て
+        // 初期化(1B 40) + 漢字モードON(1C 26) + 日本語キャラクタセット(1B 54 00)
+        const initCommands = [0x1B, 0x40, 0x1C, 0x26, 0x1B, 0x54, 0x00];
+        
+        // 最後に多めの改行（紙送り）を足す
+        const fullText = text + "\n\n\n\n";
+
+        // 文字列をUnicode配列にしてから、Encoding.jsでShift-JISのバイト配列に変換
+        const unicodeArray = Array.from(fullText).map(c => c.charCodeAt(0));
+        const sjisBytes = Encoding.convert(unicodeArray, { to: 'SJIS', from: 'UNICODE' });
+        
+        // コマンドとテキストデータを合体
+        const finalPayload = new Uint8Array([...initCommands, ...sjisBytes]);
+
+        statusDiv.innerText = "BLEでデータを送信中（ジャーッと出ます）...";
+
+        // 3. 分割送信 (BLEの1回の最大送信サイズ「20バイト」ずつに刻んで送信)
+        const chunkSize = 20;
+        for (let offset = 0; offset < finalPayload.length; offset += chunkSize) {
+            const chunk = finalPayload.slice(offset, offset + chunkSize);
+            // writeValueWithoutResponse のほうが高速で詰まりにくい
+            if (writeCharacteristic.properties.writeWithoutResponse) {
+                await writeCharacteristic.writeValueWithoutResponse(chunk);
+            } else {
+                await writeCharacteristic.writeValue(chunk);
+            }
+            // 中華チップがパンクしないように、わずかにウェイト(10ミリ秒)を入れる
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+
+        statusDiv.innerText = "🎉 印刷が正常に完了しました！";
+        
+        // 終わったらスマートに切断
+        device.gatt.disconnect();
+
+    } catch (error) {
+        console.error(error);
+        statusDiv.innerText = "【エラーが発生しました】\n" + error.message + 
+            "\n\n※確認ポイント:\n" +
+            "・プリンターの電源が入っていて、他のアプリと接続中になっていないか\n" +
+            "・このHTMLを「https://」から始まるURL、または「http://localhost」で開いているか";
+    }
+}
+</script>
+</body>
+</html>
